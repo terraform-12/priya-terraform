@@ -1,3 +1,4 @@
+
 name: Terraform Apply
 
 on:
@@ -14,34 +15,45 @@ jobs:
 
     outputs:
       matrix: ${{ steps.detect.outputs.matrix }}
+      has_changes: ${{ steps.detect.outputs.has_changes }}
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout Repository
+        uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Detect changed directories
+      - name: Detect Changed Terraform Directories
         id: detect
         env:
           BEFORE: ${{ github.event.before }}
           AFTER: ${{ github.sha }}
+
         run: |
           python3 - <<'PY'
           import subprocess
           import json
           import os
 
+          before = os.environ["BEFORE"]
+          after = os.environ["AFTER"]
+
+          if before == "0" * 40:
+              before = subprocess.check_output(
+                  ["git", "hash-object", "-t", "tree", "/dev/null"],
+                  text=True
+              ).strip()
+
           files = subprocess.check_output([
               "git", "diff", "--name-only",
-              "--no-renames",
-              os.environ["BEFORE"],
-              os.environ["AFTER"]
+              "--no-renames", before, after
           ], text=True).splitlines()
 
           folders = set()
 
           for file in files:
               parts = file.split("/")
+
               if (
                   len(parts) >= 3
                   and parts[0] in ["dev", "int", "prod", "stage"]
@@ -59,18 +71,25 @@ jobs:
               ]
           }
 
+          has_changes = "true" if folders else "false"
+
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write("matrix=" + json.dumps(matrix) + "\n")
+              f.write("has_changes=" + has_changes + "\n")
+
+          print("Changed directories:", matrix)
+          print("Has changes:", has_changes)
           PY
 
   terraform-apply:
     needs: detect-changes
 
-    if: ${{ needs.detect-changes.outputs.matrix != '{"include": []}' }}
+    if: ${{ needs.detect-changes.outputs.has_changes == 'true' }}
 
     runs-on: ubuntu-latest
 
     strategy:
+      fail-fast: false
       matrix: ${{ fromJSON(needs.detect-changes.outputs.matrix) }}
 
     environment: ${{ matrix.environment }}
@@ -84,7 +103,7 @@ jobs:
         working-directory: ${{ matrix.environment }}/${{ matrix.team }}
 
     steps:
-      - name: Checkout
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
       - name: Setup Terraform
@@ -93,6 +112,9 @@ jobs:
       - name: Terraform Init
         run: terraform init -input=false
 
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive
+
       - name: Terraform Validate
         run: terraform validate
 
@@ -100,4 +122,5 @@ jobs:
         run: terraform plan -input=false -out=tfplan
 
       - name: Terraform Apply
+        if: ${{ vars.ENABLE_TERRAFORM_APPLY == 'true' }}
         run: terraform apply -input=false tfplan
