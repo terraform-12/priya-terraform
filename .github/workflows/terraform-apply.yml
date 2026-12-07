@@ -1,0 +1,103 @@
+name: Terraform Apply
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  detect-changes:
+    runs-on: ubuntu-latest
+
+    outputs:
+      matrix: ${{ steps.detect.outputs.matrix }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect changed directories
+        id: detect
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          import json
+          import os
+
+          files = subprocess.check_output([
+              "git", "diff", "--name-only",
+              "--no-renames",
+              os.environ["BEFORE"],
+              os.environ["AFTER"]
+          ], text=True).splitlines()
+
+          folders = set()
+
+          for file in files:
+              parts = file.split("/")
+              if (
+                  len(parts) >= 3
+                  and parts[0] in ["dev", "int", "prod", "stage"]
+                  and parts[1] in ["team-a", "team-b"]
+              ):
+                  folders.add((parts[0], parts[1]))
+
+          matrix = {
+              "include": [
+                  {
+                      "environment": env,
+                      "team": team
+                  }
+                  for env, team in sorted(folders)
+              ]
+          }
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=" + json.dumps(matrix) + "\n")
+          PY
+
+  terraform-apply:
+    needs: detect-changes
+
+    if: ${{ needs.detect-changes.outputs.matrix != '{"include": []}' }}
+
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix: ${{ fromJSON(needs.detect-changes.outputs.matrix) }}
+
+    environment: ${{ matrix.environment }}
+
+    concurrency:
+      group: terraform-${{ matrix.environment }}-${{ matrix.team }}
+      cancel-in-progress: false
+
+    defaults:
+      run:
+        working-directory: ${{ matrix.environment }}/${{ matrix.team }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      - name: Terraform Init
+        run: terraform init -input=false
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        run: terraform plan -input=false -out=tfplan
+
+      - name: Terraform Apply
+        run: terraform apply -input=false tfplan
